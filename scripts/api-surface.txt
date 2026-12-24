@@ -48,7 +48,11 @@ src/adapter/prompt-inject.ts:PromptInjectorDeps/n
 src/adapter/prompt-inject.ts:PromptSection/n
 src/adapter/prompt-inject.ts:sessionIdOfAssemblyContext/1
 src/adapter/rpc-bridge.ts:RpcBridgeOptions/n
+src/adapter/rpc-bridge.ts:TrustHeaders/n
+src/adapter/rpc-bridge.ts:isTrustedRequest/2
+src/adapter/rpc-bridge.ts:readTrustedHostnames/1
 src/adapter/rpc-bridge.ts:registerRpcBridge/4
+src/adapter/rpc-bridge.ts:trustedHostnames/1
 src/adapter/session-bridge.ts:COLD_DELIVERY_PREFIX/n
 src/adapter/session-bridge.ts:DeliverResult/n
 src/adapter/session-bridge.ts:DeliverUrgency/n

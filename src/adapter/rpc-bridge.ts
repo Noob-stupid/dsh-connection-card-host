@@ -18,11 +18,14 @@
  * 线上格式完全一致，无需自定义协议。
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ConnectionCardHostService } from './stable-api.js'
 import type { PermissionLevel, CardScope } from '../types/index.js'
 import { RPC_CHANNEL, RPC_ENDPOINTS, type RpcResult } from '../types/rpc.js'
 import { safeCtxGet } from '../safe-ctx.js'
+import { dshHomeDir } from '../core/persistence.js'
 
 const ok = (value: unknown): RpcResult<unknown> => ({ ok: true, value })
 
@@ -319,13 +322,115 @@ function isLoopbackHostname(hostname: string): boolean {
   return h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h === '::1'
 }
 
+/** 看起来像主机名（含点、有字母 ✓）—— 用来从**本机状态文件**里挑出主机名，不靠猜字段名 ✓。 */
+const HOSTNAME_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/
+
 /**
- * 只接受本机来源的请求。
- * 对齐 DSH：Host 必须是 loopback；拒绝跨站标记；Origin 若存在必须与 Host 同源。
- * 诚实说明：这是反 DNS-rebinding / 反跨站的护栏，不是认证层。
+ * 从一个任意 JSON 值里**挖出所有像主机名的字符串** ✓。
+ *
+ * 为什么"挖"而不是读固定字段 ✗：`~/.dsh/tailscale.json` 的字段形状不属于我们的协议 ✓
+ * —— 写死 `data.hostname` 等某个猜测字段，DSH 换个拼法就静默失效 ✗。
+ * ⇒ 递归收集 ✓：裸主机名 ✓ / URL（`https://x.ts.net/…` ✓）都能认 ✓，全数字的（`1.0.0` ✗）不算 ✓。
  */
-function isTrusted(req: IncomingMessage): boolean {
-  const host = req.headers.host
+function hostnamesIn(value: unknown, depth = 0): string[] {
+  if (depth > 5) return []
+  if (typeof value === 'string') {
+    const s = value.trim()
+    if (s === '') return []
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) {
+      try {
+        const u = new URL(s)
+        const h = u.hostname.replace(/\.$/, '').toLowerCase()
+        return HOSTNAME_RE.test(h) && /[a-z]/.test(h) ? [h] : []
+      } catch {
+        return []
+      }
+    }
+    const h = s.replace(/\.$/, '').toLowerCase()
+    return HOSTNAME_RE.test(h) && /[a-z]/.test(h) ? [h] : []
+  }
+  if (Array.isArray(value)) return value.flatMap((v) => hostnamesIn(v, depth + 1))
+  if (value && typeof value === 'object') {
+    return Object.values(value as Record<string, unknown>).flatMap((v) => hostnamesIn(v, depth + 1))
+  }
+  return []
+}
+
+/**
+ * **除 loopback 之外，还可信的 Host 名**（issue #1：Tailscale 下 403）✓
+ *
+ * ## 背景
+ *
+ * 原来的围栏只认 loopback 四个名字 ✗ —— 而 DSH 可以**通过 Tailscale 的 HTTPS 域名**打开 ✓
+ * （profile 把发布名写在 `~/.dsh/tailscale.json` ✓）。那时页面同源请求的 Host 就是那个域名 ✗
+ * ⇒ 一律 403 ✓ ⇒ 面板在 Tailscale 下打不开 ✓。
+ *
+ * ## 来源必须是**本机状态**，而不是请求头 ✓
+ *
+ *   · `$DSH_HOME/tailscale.json` —— DSH 自己发布的 Tailscale 名 ✓
+ *   · `$DSH_HOME/connection-cards/trusted-hosts.json` —— 用户显式白名单 ✓（数组，或 `{ hosts: [...] }` ✓）
+ *
+ * ⚠️ **绝不能**"信任请求里的 Host 因为它是同源的" ✗ —— 那正是 DNS rebinding 要防的 ✓
+ * （攻击者的域名解析到 127.0.0.1 ⇒ Host 就是攻击者的域名 ✗）。
+ * 这里放行的只是**用户自己机器上已有的名字** ✓。
+ */
+export function readTrustedHostnames(dshHome: string): string[] {
+  const out = new Set<string>()
+  try {
+    const raw = JSON.parse(readFileSync(join(dshHome, 'tailscale.json'), 'utf8')) as unknown
+    for (const h of hostnamesIn(raw)) out.add(h)
+  } catch {
+    /* 没有这个文件 / 读不了 ⇒ 就只是 Loopback ✓（行为回到修复前 ✓） */
+  }
+  try {
+    const raw = JSON.parse(
+      readFileSync(join(dshHome, 'connection-cards', 'trusted-hosts.json'), 'utf8'),
+    ) as unknown
+    const arr = Array.isArray(raw)
+      ? raw
+      : raw && typeof raw === 'object' && Array.isArray((raw as { hosts?: unknown }).hosts)
+        ? (raw as { hosts: unknown[] }).hosts
+        : []
+    for (const h of arr) {
+      if (typeof h === 'string' && h.trim() !== '') out.add(h.trim().replace(/\.$/, '').toLowerCase())
+    }
+  } catch {
+    /* 同上 ✓ */
+  }
+  return [...out]
+}
+
+/** 小缓存：RPC 调用可能很密 ✓，不必每请求读两次文件 ✗。10 秒过期 ✓。 */
+let trustedCache: { key: string; at: number; hosts: string[] } | undefined
+
+export function trustedHostnames(dshHome: string): string[] {
+  const now = Date.now()
+  if (trustedCache && trustedCache.key === dshHome && now - trustedCache.at < 10_000) {
+    return trustedCache.hosts
+  }
+  const hosts = readTrustedHostnames(dshHome)
+  trustedCache = { key: dshHome, at: now, hosts }
+  return hosts
+}
+
+/** 信任判定的输入（只取我们看的那三个头 ✓）—— 纯函数，可测 ✓。 */
+export interface TrustHeaders {
+  host?: string
+  origin?: string
+  'sec-fetch-site'?: string
+}
+
+/**
+ * 纯函数版的信任判定 ✓（导出供测试 ✓）。
+ *
+ * 规则（顺序不变 ✓，只是 Host 的允许集合扩大了 ✓）：
+ *   1. 必须有 Host ✓
+ *   2. Host 的 hostname ∈ loopback ∪ extraHosts ✓
+ *   3. `sec-fetch-site: cross-site` ⇒ 拒绝 ✓
+ *   4. 有 Origin ⇒ 必须与 Host **同源**（`URL.host` 相同 ✓）
+ */
+export function isTrustedRequest(headers: TrustHeaders, extraHosts: readonly string[] = []): boolean {
+  const host = headers.host
   if (typeof host !== 'string' || host === '') return false
 
   let hostUrl: URL
@@ -334,17 +439,37 @@ function isTrusted(req: IncomingMessage): boolean {
   } catch {
     return false
   }
-  if (!isLoopbackHostname(hostUrl.hostname)) return false
+  const h = hostUrl.hostname.toLowerCase()
+  if (!isLoopbackHostname(h) && !extraHosts.includes(h)) return false
 
-  if (req.headers['sec-fetch-site'] === 'cross-site') return false
+  if (headers['sec-fetch-site'] === 'cross-site') return false
 
-  const origin = req.headers.origin
+  const origin = headers.origin
   if (origin === undefined) return true
   try {
     return new URL(origin).host === hostUrl.host
   } catch {
     return false
   }
+}
+
+/**
+ * 只接受**本机或本机已发布的域名**来源的请求。
+ * 对齐 DSH：Host 必须是 loopback 或本机 Tailscale 名；拒绝跨站标记；Origin 若存在必须与 Host 同源。
+ * 诚实说明：这是反 DNS-rebinding / 反跨站的护栏，不是认证层。
+ */
+function isTrusted(req: IncomingMessage): boolean {
+  const raw = req.headers as Record<string, string | string[] | undefined>
+  const one = (v: string | string[] | undefined): string | undefined =>
+    Array.isArray(v) ? v[0] : v
+  return isTrustedRequest(
+    {
+      host: one(raw.host),
+      origin: one(raw.origin),
+      'sec-fetch-site': one(raw['sec-fetch-site']),
+    },
+    trustedHostnames(dshHomeDir()),
+  )
 }
 
 // ─── HTTP 辅助 ───
@@ -433,7 +558,18 @@ export function registerRpcBridge(
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (!isTrusted(req)) {
-      sendJson(res, 403, fail('来源不受信任（仅接受本机同源请求）'))
+      /**
+       * 拒绝文案要说清"**下一步该做什么**" ✓ —— 以前只写"仅接受本机同源请求" ✗：
+       * 通过 Tailscale 域名打开的人看到这句，会以为"只能在本机用" ✓
+       * （而其实**本机已发布的域名**是允许的 ✓，issue #1 就是这个误会 ✓）。
+       */
+      sendJson(
+        res,
+        403,
+        fail(
+          '来源不受信任（仅接受 localhost / 127.0.0.1，或本机已发布的 Tailscale 域名，且必须同源）',
+        ),
+      )
       return
     }
     if (req.method !== 'POST') {
