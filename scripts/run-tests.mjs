@@ -53,6 +53,8 @@ const STEPS = [
   'scripts/test-log-sink.mjs',
   /** P2-2：客户端能力面按**允许清单**转发（正控 + 负控 + 无解析器边界 ✓）。 */
   'scripts/test-client-services.mjs',
+  /** issue #1：Host 信任栅栏（loopback ✓ / 本机 Tailscale 名 ✓ / 别的域名仍拒 ✗）。 */
+  'scripts/test-rpc-trust.mjs',
   'scripts/test-bridge.mjs',
   'scripts/test-status.mjs',
   'scripts/test-host-wiring.mjs',
